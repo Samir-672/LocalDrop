@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.1
+
+- Keep browser pairing across page refreshes and browser restarts with a persistent `HttpOnly`, `SameSite=Strict` session cookie; sessions are invalidated on disconnect or when the Android server restarts.
+- Keep successful upload progress cards and confirmation messages temporary, while retaining failed uploads for retry or dismissal.
+- Upload multiple selected files concurrently and keep each transfer's progress and cleanup independent.
+
 ## v1.0.0
 
 Initial feature set:

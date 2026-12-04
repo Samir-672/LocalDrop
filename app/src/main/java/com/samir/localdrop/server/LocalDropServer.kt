@@ -12,7 +12,6 @@ import java.net.NetworkInterface
 import java.security.SecureRandom
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
-import kotlin.time.Duration.Companion.minutes
 
 class LocalDropServer(
     private val context: Context,
@@ -21,8 +20,7 @@ class LocalDropServer(
 ) : NanoHTTPD(port) {
     private val gson = Gson()
     private var accessCode = generateCode()
-    private val tokens = ConcurrentHashMap<String, Long>()
-    private val sessionDuration = 30.minutes.inWholeMilliseconds
+    private val tokens = ConcurrentHashMap.newKeySet<String>()
 
     fun getAccessCode(): String = accessCode
 
@@ -54,16 +52,21 @@ class LocalDropServer(
             if (body.error != null) return jsonResponse(body.status, mapOf("error" to body.error))
             if ((body.values["code"] ?: "") != accessCode) return jsonResponse(401, mapOf("error" to "Invalid access code"))
             val token = generateToken()
-            tokens[token] = System.currentTimeMillis() + sessionDuration
-            return jsonResponse(200, mapOf("token" to token))
+            tokens.add(token)
+            return jsonResponse(200, mapOf("ok" to true)).apply {
+                addHeader("Set-Cookie", sessionCookie(token))
+            }
         }
         if (session.method == Method.POST && uri == "/api/logout") {
-            val token = bearerToken(session)
+            val token = sessionToken(session)
             if (token != null) tokens.remove(token)
-            return jsonResponse(200, mapOf("ok" to true))
+            return jsonResponse(200, mapOf("ok" to true)).apply {
+                addHeader("Set-Cookie", expiredSessionCookie())
+            }
         }
-        val token = bearerToken(session)
-        if (!isAuthorized(token)) return jsonResponse(401, mapOf("error" to "Unauthorized"))
+        val token = sessionToken(session)
+        if (!isAuthorized(token)) return unauthorizedResponse()
+        val authenticatedToken = token ?: return unauthorizedResponse()
 
         return when {
             session.method == Method.GET && uri == "/api/items" ->
@@ -126,6 +129,8 @@ class LocalDropServer(
                 }
             }
             else -> jsonResponse(404, mapOf("error" to "Not found"))
+        }.apply {
+            addHeader("Set-Cookie", sessionCookie(authenticatedToken))
         }
     }
 
@@ -173,14 +178,31 @@ class LocalDropServer(
     private fun bearerToken(session: IHTTPSession): String? =
         session.headers["authorization"]?.removePrefix("Bearer ")?.trim()
 
-    private fun isAuthorized(token: String?): Boolean {
-        val expiry = token?.let(tokens::get) ?: return false
-        if (expiry < System.currentTimeMillis()) {
-            tokens.remove(token)
-            return false
+    private fun sessionToken(session: IHTTPSession): String? =
+        cookieToken(session) ?: bearerToken(session)
+
+    private fun cookieToken(session: IHTTPSession): String? =
+        session.headers["cookie"]
+            ?.split(';')
+            ?.firstNotNullOfOrNull { part ->
+                val separator = part.indexOf('=')
+                if (separator < 0 || part.substring(0, separator).trim() != SESSION_COOKIE_NAME) null
+                else part.substring(separator + 1).trim()
+            }
+
+    private fun isAuthorized(token: String?): Boolean =
+        token != null && tokens.contains(token)
+
+    private fun unauthorizedResponse(): Response =
+        jsonResponse(401, mapOf("error" to "Unauthorized")).apply {
+            addHeader("Set-Cookie", expiredSessionCookie())
         }
-        return true
-    }
+
+    private fun sessionCookie(token: String): String =
+        "$SESSION_COOKIE_NAME=$token; Path=/; HttpOnly; SameSite=Strict; Max-Age=$SESSION_COOKIE_MAX_AGE_SECONDS"
+
+    private fun expiredSessionCookie(): String =
+        "$SESSION_COOKIE_NAME=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
 
     private fun assetResponse(path: String): Response {
         val clean = path.trimStart('/').ifBlank { "index.html" }
@@ -244,6 +266,8 @@ class LocalDropServer(
 
     companion object {
         private const val MAX_JSON_BYTES = 1_000_000L
+        private const val SESSION_COOKIE_MAX_AGE_SECONDS = 34_560_000
+        private const val SESSION_COOKIE_NAME = "localdrop-session"
         private const val ENCODED_FILENAME_PREFIX = "ld64-"
         private const val ENCODED_METADATA_PREFIX = "ldmeta1-"
 

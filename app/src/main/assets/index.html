@@ -105,6 +105,7 @@
     .transfer-size{flex:none;color:var(--muted);font-size:12px}
     .transfer-progress{display:block;width:100%;height:8px;margin:9px 0 5px;accent-color:var(--primary)}
     .transfer-foot{display:flex;justify-content:space-between;gap:10px;color:var(--muted);font-size:12px}
+    .transfer-dismiss{min-height:34px;margin-top:8px;padding:6px 11px;font-size:12px}
     .transfer[data-state=success] .transfer-state{color:var(--success)}
     .transfer[data-state=error] .transfer-state{color:var(--error)}
     .spinner{display:inline-block;width:15px;height:15px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:spin .7s linear infinite}
@@ -203,17 +204,23 @@
 <script>
 const POLL_INTERVAL_MS=1500;
 const VALID_THEMES=['light','dark','system'];
-let token=sessionStorage.getItem('localdrop-token')||'';
+let paired=localStorage.getItem('localdrop-paired')==='true';
 let theme=localStorage.getItem('localdrop-theme');
 if(!VALID_THEMES.includes(theme))theme='system';
 let pollTimer=null;
 let itemsRequest=null;
 let itemsGeneration=0;
+let uploadStatusTimer=null;
+let uploadStatusVersion=0;
 let textSending=false;
 let fileUploading=false;
 let clearingItems=false;
 let sharedItems=[];
 let selectedFiles=[];
+let nextTransferId=0;
+const transferRows=new Map();
+const failedUploadTransfers=new Map();
+let uploadStatus={message:'',isError:false};
 const colorScheme=matchMedia('(prefers-color-scheme: dark)');
 const byId=id=>document.getElementById(id);
 
@@ -245,6 +252,23 @@ function statusMessage(id,message,isError=false){
   element.textContent=message;
   element.classList.toggle('error',isError);
 }
+function setUploadStatus(message,isError=false,autoDismissMs=0){
+  if(uploadStatusTimer!==null){clearTimeout(uploadStatusTimer);uploadStatusTimer=null}
+  const version=++uploadStatusVersion;
+  uploadStatus={message,isError};
+  renderUploadStatus();
+  if(autoDismissMs>0){
+    uploadStatusTimer=setTimeout(()=>{
+      if(version!==uploadStatusVersion)return;
+      uploadStatusTimer=null;
+      uploadStatus={message:'',isError:false};
+      renderUploadStatus();
+    },autoDismissMs);
+  }
+}
+function renderUploadStatus(){
+  statusMessage('uploadStatus',uploadStatus.message,uploadStatus.isError);
+}
 function explainStatus(status,serverMessage){
   if(serverMessage)return serverMessage;
   return ({400:'The request was invalid.',401:'Your session expired. Connect again.',403:'This action is not allowed.',404:'The shared item no longer exists.',413:'The request or file is too large.',500:'The phone could not complete the request.'})[status]||`Request failed (${status}).`;
@@ -254,17 +278,19 @@ async function request(path,options={},authenticated=true,timeoutMs=15000){
   const timeout=timeoutMs>0?setTimeout(()=>controller.abort(),timeoutMs):null;
   const headers=new Headers(options.headers||{});
   headers.set('Accept','application/json');
-  if(authenticated&&token)headers.set('Authorization','Bearer '+token);
   if(typeof options.body==='string'&&!headers.has('Content-Type'))headers.set('Content-Type','application/json; charset=UTF-8');
   try{
-    const response=await fetch(path,{...options,headers,signal:controller.signal});
+    const response=await fetch(path,{...options,headers,credentials:'same-origin',signal:controller.signal});
     if(!response.ok){
       const payload=await response.clone().json().catch(()=>({}));
       throw new ApiError(response.status,explainStatus(response.status,payload.error));
     }
     return response;
   }catch(error){
-    if(error instanceof ApiError)throw error;
+    if(error instanceof ApiError){
+      if(authenticated&&error.status===401)clearPairing();
+      throw error;
+    }
     if(error.name==='AbortError')throw new Error('LocalDrop did not respond. Check that the phone server is running.');
     if(error instanceof TypeError)throw new Error('Could not reach LocalDrop. Check the URL and Wi-Fi connection.');
     throw error;
@@ -277,6 +303,15 @@ async function requestJson(path,options={},authenticated=true){
 function setConnected(connected){
   byId('connectionStatus').classList.toggle('hidden',!connected);
   byId('logout').classList.toggle('hidden',!connected);
+}
+function clearPairing(){
+  paired=false;
+  localStorage.removeItem('localdrop-paired');
+  stopPolling();
+  setConnected(false);
+  byId('app').classList.add('hidden');
+  byId('login').classList.remove('hidden');
+  byId('code').value='';
 }
 async function showApp(){
   byId('login').classList.add('hidden');
@@ -434,6 +469,17 @@ function filenameFromResponse(header,fallback){
   const plain=header&&header.match(/filename=\"?([^\";]+)\"?/i);
   return plain?plain[1]:fallback;
 }
+function renderTransfers(){
+  const container=byId('transfers');
+  const fragment=document.createDocumentFragment();
+  Array.from(transferRows.values()).reverse().forEach(transfer=>fragment.append(transfer.row));
+  container.replaceChildren(fragment);
+}
+function removeTransfer(transfer){
+  if(transferRows.get(transfer.id)!==transfer)return;
+  transferRows.delete(transfer.id);
+  renderTransfers();
+}
 function createTransferRow(name,size,state='Queued'){
   const row=document.createElement('div');
   row.className='transfer';
@@ -461,8 +507,10 @@ function createTransferRow(name,size,state='Queued'){
   head.append(title,sizeLabel);
   foot.append(stateLabel,detail);
   row.append(head,progress,foot);
-  byId('transfers').prepend(row);
-  return {row,progress,stateLabel,detail,start:0,size};
+  const transfer={id:++nextTransferId,row,progress,stateLabel,detail,start:0,size};
+  transferRows.set(transfer.id,transfer);
+  renderTransfers();
+  return transfer;
 }
 function updateTransfer(transfer,loaded,total,start){
   if(!transfer.start)transfer.start=start||Date.now();
@@ -630,7 +678,13 @@ function renderSelectedFiles(){
     remove.textContent='×';
     remove.setAttribute('aria-label',`Remove ${file.name}`);
     remove.disabled=fileUploading;
-    remove.onclick=()=>{selectedFiles.splice(index,1);renderSelectedFiles()};
+    remove.onclick=()=>{
+      const failedTransfer=failedUploadTransfers.get(file);
+      if(failedTransfer){dismissFailedUpload(file,failedTransfer);return}
+      selectedFiles.splice(index,1);
+      renderSelectedFiles();
+      setUploadStatus(selectedFiles.length?`${selectedFiles.length} file${selectedFiles.length===1?'':'s'} ready to upload.`:'');
+    };
     row.append(details,remove);
     fragment.append(row);
   });
@@ -640,12 +694,35 @@ function renderSelectedFiles(){
   byId('uploadButton').textContent=fileUploading?'Uploading…':`Upload ${selectedFiles.length?`${selectedFiles.length} selected file${selectedFiles.length===1?'':'s'}`:'selected files'}`;
 }
 function addSelectedFiles(files){
-  if(fileUploading){statusMessage('uploadStatus','Wait for the current upload to finish before adding files.',true);return}
+  if(fileUploading){setUploadStatus('Wait for the current upload to finish before adding files.',true);return}
   for(const file of files){
     if(!selectedFiles.some(existing=>existing.name===file.name&&existing.size===file.size&&existing.lastModified===file.lastModified))selectedFiles.push(file);
   }
   renderSelectedFiles();
-  statusMessage('uploadStatus',selectedFiles.length?`${selectedFiles.length} file${selectedFiles.length===1?'':'s'} ready to upload.`:'');
+  setUploadStatus(selectedFiles.length?`${selectedFiles.length} file${selectedFiles.length===1?'':'s'} ready to upload.`:'');
+}
+function dismissFailedUpload(file,transfer){
+  if(failedUploadTransfers.get(file)!==transfer)return;
+  failedUploadTransfers.delete(file);
+  removeTransfer(transfer);
+  selectedFiles=selectedFiles.filter(selected=>selected!==file);
+  renderSelectedFiles();
+  const failedCount=failedUploadTransfers.size;
+  setUploadStatus(
+    failedCount?`${failedCount} file${failedCount===1?'':'s'} failed. Remove or retry the failed files.`:
+      selectedFiles.length?`${selectedFiles.length} file${selectedFiles.length===1?'':'s'} ready to upload.`:'',
+    failedCount>0
+  );
+}
+function addFailedUploadDismiss(transfer,file){
+  const button=document.createElement('button');
+  button.type='button';
+  button.className='secondary transfer-dismiss';
+  button.textContent='Dismiss';
+  button.disabled=fileUploading;
+  button.setAttribute('aria-label',`Dismiss failed upload ${file.name}`);
+  button.onclick=()=>dismissFailedUpload(file,transfer);
+  transfer.row.append(button);
 }
 function uploadSingleFile(file,transfer){
   return new Promise((resolve,reject)=>{
@@ -654,12 +731,14 @@ function uploadSingleFile(file,transfer){
     form.append('file0',file,'ldmeta1-'+metadata);
     const xhr=new XMLHttpRequest();
     xhr.open('POST','/api/upload');
-    xhr.setRequestHeader('Authorization','Bearer '+token);
     xhr.upload.onprogress=event=>{
       if(event.lengthComputable)updateTransfer(transfer,event.loaded,event.total,transfer.start||Date.now());
       else updateTransfer(transfer,event.loaded,0,transfer.start||Date.now());
     };
-    xhr.onload=()=>xhr.status>=200&&xhr.status<300?resolve():reject(new Error(apiErrorFromXhr(xhr)));
+    xhr.onload=()=>{
+      if(xhr.status===401)clearPairing();
+      xhr.status>=200&&xhr.status<300?resolve():reject(new Error(apiErrorFromXhr(xhr)));
+    };
     xhr.onerror=()=>reject(new Error('Upload interrupted. Check the connection and try again.'));
     xhr.ontimeout=()=>reject(new Error('Upload timed out. Please try again.'));
     xhr.send(form);
@@ -674,7 +753,12 @@ async function uploadSelectedFiles(){
   const batch=selectedFiles.slice();
   const failed=[];
   let completed=0;
-  for(const file of batch){
+  await Promise.all(batch.map(async file=>{
+    const previousTransfer=failedUploadTransfers.get(file);
+    if(previousTransfer){
+      removeTransfer(previousTransfer);
+      failedUploadTransfers.delete(file);
+    }
     const transfer=createTransferRow(file.name,file.size,'Queued');
     transfer.stateLabel.textContent='Queued';
     transfer.detail.textContent='Waiting';
@@ -684,20 +768,31 @@ async function uploadSelectedFiles(){
       await uploadSingleFile(file,transfer);
       finishTransfer(transfer,true,'');
       completed++;
+      showToast('File uploaded successfully.');
+      setTimeout(()=>removeTransfer(transfer),3000);
     }catch(error){
       finishTransfer(transfer,false,error.message);
+      failedUploadTransfers.set(file,transfer);
+      addFailedUploadDismiss(transfer,file);
       failed.push(file);
     }
-  }
+  }));
   selectedFiles=failed;
   fileUploading=false;
+  failedUploadTransfers.forEach(transfer=>{
+    const dismiss=transfer.row.querySelector('.transfer-dismiss');
+    if(dismiss)dismiss.disabled=false;
+  });
   byId('browseFiles').disabled=false;
   byId('uploadZone').removeAttribute('aria-busy');
   byId('files').value='';
   renderSelectedFiles();
+  if(failed.length){
+    setUploadStatus(`${completed} uploaded; ${failed.length} failed. Retry or dismiss the failed files.`,true);
+  }else if(completed){
+    setUploadStatus(`${completed} file${completed===1?'':'s'} uploaded successfully.`,false,3000);
+  }
   if(completed)await refreshItems();
-  statusMessage('uploadStatus',failed.length?`${completed} uploaded; ${failed.length} failed. Remove or retry the failed files.`:`${completed} file${completed===1?'':'s'} uploaded successfully.`,failed.length>0);
-  if(completed)showToast(`${completed} file${completed===1?'':'s'} uploaded.`);
 }
 byId('loginForm').addEventListener('submit',async event=>{
   event.preventDefault();
@@ -712,9 +807,9 @@ byId('loginForm').addEventListener('submit',async event=>{
   error.textContent='';
   try{
     const result=await requestJson('/api/login',{method:'POST',body:JSON.stringify({code:byId('code').value.trim()})},false);
-    if(typeof result.token!=='string'||!result.token)throw new Error('The server returned an invalid session. Please try again.');
-    token=result.token;
-    sessionStorage.setItem('localdrop-token',token);
+    if(!result||result.ok!==true)throw new Error('The server did not confirm the session. Please try again.');
+    paired=true;
+    localStorage.setItem('localdrop-paired','true');
     await showApp();
   }catch(error){byId('loginError').textContent=error.message||'Unable to connect. Please try again.'}
   finally{button.disabled=false;label.textContent='Connect';spinner.classList.add('hidden')}
@@ -722,13 +817,7 @@ byId('loginForm').addEventListener('submit',async event=>{
 byId('logout').onclick=async()=>{
   try{await request('/api/logout',{method:'POST',body:'{}'})}
   catch(error){showToast('Disconnected locally. '+error.message,true)}
-  stopPolling();
-  token='';
-  sessionStorage.removeItem('localdrop-token');
-  setConnected(false);
-  byId('app').classList.add('hidden');
-  byId('login').classList.remove('hidden');
-  byId('code').value='';
+  clearPairing();
 };
 byId('themeSelect').addEventListener('change',event=>setTheme(event.target.value));
 if(colorScheme.addEventListener)colorScheme.addEventListener('change',()=>{if(theme==='system')applyTheme()});
@@ -763,9 +852,7 @@ uploadZone.addEventListener('drop',event=>{
 applyTheme();
 renderSelectedFiles();
 (async()=>{
-  if(!token)return;
-  try{await request('/api/items');await showApp()}
-  catch(_){token='';sessionStorage.removeItem('localdrop-token')}
+  if(paired)await showApp();
 })();
 </script>
 </body>

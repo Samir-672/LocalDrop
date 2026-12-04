@@ -1,4 +1,4 @@
-# LocalDrop v1.0.0
+# LocalDrop v1.0.1
 
 LocalDrop is an Android app that hosts a text and file sharing page on a local network. Open the address shown by the phone in a browser, authenticate with the current six-digit access code, and share items between the phone and connected browsers.
 
@@ -54,7 +54,7 @@ Release signing is read from the build process environment; credentials and the 
 
 If any value is missing, release packaging fails with the names of the missing variables. Never put their values in Gradle files, command-line arguments, documentation, or Git. A successful signed APK is written to `app/build/outputs/apk/release/app-release.apk`.
 
-The application ID is `com.samir.localdrop`, the version name is `1.0.0`, and the version code is `1`. A release is not ready to distribute until a project owner supplies and safeguards signing credentials and verifies the resulting APK.
+The application ID is `com.samir.localdrop`, the version name is `1.0.1`, and the version code is `2`. A release is not ready to distribute until a project owner supplies and safeguards signing credentials and verifies the resulting APK.
 
 ## Screenshots
 
@@ -64,8 +64,8 @@ No product screenshots are included yet. See [screenshots/README.md](./screensho
 
 - [CONTRIBUTING.md](./CONTRIBUTING.md) explains the contribution and validation workflow.
 - [SECURITY.md](./SECURITY.md) documents the current HTTP and local-network limitations.
-- [CHANGELOG.md](./CHANGELOG.md) lists the v1.0.0 feature set.
-- [Release notes draft](./RELEASE_NOTES_v1.0.0.md) is prepared for a future GitHub release.
+- [CHANGELOG.md](./CHANGELOG.md) lists changes by release version.
+- [v1.0.0 release notes](./RELEASE_NOTES_v1.0.0.md) document the initial release.
 
 LocalDrop is licensed under the [MIT License](./LICENSE).
 

@@ -56,12 +56,16 @@ class LocalDropServerApiTest {
 
         val login = postJson("/api/login", gson.toJson(mapOf("code" to server.getAccessCode())))
         assertEquals(200, login.status)
-        val token = gson.fromJson(login.body, Map::class.java)["token"] as String
-        assertTrue(token.isNotBlank())
+        assertEquals(true, gson.fromJson(login.body, Map::class.java)["ok"])
+        assertFalse(gson.fromJson(login.body, Map::class.java).containsKey("token"))
+        val sessionCookie = login.setCookie?.substringBefore(';')
+        assertNotNull(login.body, sessionCookie)
+        assertPersistentSessionCookie(login.setCookie)
 
         val message = "বাংলা text\nUnicode 🎉"
-        val created = postJson("/api/text", gson.toJson(mapOf("text" to message)), token)
+        val created = postJson("/api/text", gson.toJson(mapOf("text" to message)), sessionCookie)
         assertEquals(201, created.status)
+        assertPersistentSessionCookie(created.setCookie)
         val item = gson.fromJson(created.body, Map::class.java)
         assertEquals("text", item["type"])
         assertEquals(message, item["text"])
@@ -70,20 +74,47 @@ class LocalDropServerApiTest {
         assertEquals(null, item["mimeType"])
         val id = item["id"] as String
 
-        val listed = request("GET", "/api/items", token)
+        val listed = request("GET", "/api/items", sessionCookie)
         assertEquals(200, listed.status)
         val listedItems = gson.fromJson(listed.body, List::class.java).filterIsInstance<Map<*, *>>()
         assertEquals(message, listedItems.single()["text"])
         assertEquals("text", listedItems.single()["type"])
         assertEquals(message, SharedRepository(context).load().single().text)
         repository.addText("Android-origin text")
-        assertTrue(request("GET", "/api/items", token).body.contains("Android-origin text"))
-        assertEquals(404, request("DELETE", "/api/items/missing-id", token).status)
-        assertEquals(200, request("DELETE", "/api/items/$id", token).status)
-        assertEquals(404, request("DELETE", "/api/items/$id", token).status)
-        assertEquals(200, request("GET", "/api/items", token).status)
+        assertTrue(request("GET", "/api/items", sessionCookie).body.contains("Android-origin text"))
+        assertEquals(404, request("DELETE", "/api/items/missing-id", sessionCookie).status)
+        assertEquals(200, request("DELETE", "/api/items/$id", sessionCookie).status)
+        assertEquals(404, request("DELETE", "/api/items/$id", sessionCookie).status)
+        assertEquals(200, request("GET", "/api/items", sessionCookie).status)
         server.invalidateSessions()
-        assertEquals(401, request("GET", "/api/items", token).status)
+        val invalidSession = request("GET", "/api/items", sessionCookie)
+        assertEquals(401, invalidSession.status)
+        assertTrue(invalidSession.setCookie!!.contains("Max-Age=0"))
+    }
+
+    @Test
+    fun logout_invalidates_the_cookie_session_and_expires_the_browser_cookie() {
+        val sessionCookie = authenticate()
+
+        val logout = request("POST", "/api/logout", sessionCookie)
+
+        assertEquals(200, logout.status)
+        assertTrue(logout.setCookie!!.contains("Max-Age=0"))
+        assertEquals(401, request("GET", "/api/items", sessionCookie).status)
+    }
+
+    @Test
+    fun server_restart_invalidates_the_persistent_browser_cookie() {
+        val sessionCookie = authenticate()
+        val newServer = LocalDropServer(context, repository, 0)
+        server.stop()
+        server = newServer
+        server.start()
+
+        val response = request("GET", "/api/items", sessionCookie)
+
+        assertEquals(401, response.status)
+        assertTrue(response.setCookie!!.contains("Max-Age=0"))
     }
 
     @Test
@@ -119,8 +150,8 @@ class LocalDropServerApiTest {
         )
         File(context.filesDir, "shared-items.json").writeText(gson.toJson(listOf(legacyText)))
 
-        val token = authenticate()
-        val listed = request("GET", "/api/items", token)
+        val sessionCookie = authenticate()
+        val listed = request("GET", "/api/items", sessionCookie)
 
         assertEquals(200, listed.status)
         val item = gson.fromJson(listed.body, List::class.java).single() as Map<*, *>
@@ -134,7 +165,7 @@ class LocalDropServerApiTest {
 
     @Test
     fun authenticated_multiple_upload_and_large_file_download_preserve_bytes() {
-        val token = authenticate()
+        val sessionCookie = authenticate()
         val large = ByteArray(2 * 1024 * 1024 + 37) { (it * 31).toByte() }
         val small = "small file".toByteArray(Charsets.UTF_8)
         val boundary = "localdrop-test-boundary"
@@ -148,7 +179,7 @@ class LocalDropServerApiTest {
         val uploaded = request(
             "POST",
             "/api/upload",
-            token,
+            sessionCookie,
             "multipart/form-data; boundary=$boundary",
             upload
         )
@@ -167,7 +198,7 @@ class LocalDropServerApiTest {
         val id = fileItem["id"] as String
         assertEquals(401, request("GET", "/api/files/$id").status)
 
-        val download = open("GET", "/api/files/$id", token)
+        val download = open("GET", "/api/files/$id", sessionCookie)
         assertEquals(200, download.responseCode)
         assertTrue(download.getHeaderField("Content-Disposition").contains("filename*=UTF-8''"))
         val digest = MessageDigest.getInstance("SHA-256")
@@ -188,14 +219,14 @@ class LocalDropServerApiTest {
 
         val storedFile = repository.safeFile(fileItem["relativePath"] as String)!!
         assertTrue(storedFile.delete())
-        val missing = request("GET", "/api/files/$id", token)
+        val missing = request("GET", "/api/files/$id", sessionCookie)
         assertEquals(404, missing.status)
         assertTrue(missing.body.contains("File not found"))
     }
 
     @Test
     fun empty_upload_is_rejected_without_creating_file_metadata() {
-        val token = authenticate()
+        val sessionCookie = authenticate()
         val boundary = "localdrop-empty-file-boundary"
         val upload = multipart(
             boundary,
@@ -205,7 +236,7 @@ class LocalDropServerApiTest {
         val response = request(
             "POST",
             "/api/upload",
-            token,
+            sessionCookie,
             "multipart/form-data; boundary=$boundary",
             upload
         )
@@ -235,7 +266,7 @@ class LocalDropServerApiTest {
 
     @Test
     fun clear_all_removes_shared_files_and_records_without_invalidating_server_or_session() {
-        val token = authenticate()
+        val sessionCookie = authenticate()
         val accessCode = server.getAccessCode()
         repository.addText("First shared text")
         repository.addText("Second shared text")
@@ -253,7 +284,7 @@ class LocalDropServerApiTest {
         assertEquals(3, repository.load().size)
         assertTrue(storedFile.isFile)
 
-        val cleared = request("DELETE", "/api/items", token)
+        val cleared = request("DELETE", "/api/items", sessionCookie)
         assertEquals(200, cleared.status)
         val result = gson.fromJson(cleared.body, Map::class.java)
         assertEquals(true, result["ok"])
@@ -264,9 +295,9 @@ class LocalDropServerApiTest {
         assertTrue(repository.sharedDir.listFiles()!!.isEmpty())
         assertTrue(server.isAlive)
         assertEquals(accessCode, server.getAccessCode())
-        assertEquals(200, request("GET", "/api/items", token).status)
+        assertEquals(200, request("GET", "/api/items", sessionCookie).status)
 
-        assertEquals(201, postJson("/api/text", """{"text":"New text after clear"}""", token).status)
+        assertEquals(201, postJson("/api/text", """{"text":"New text after clear"}""", sessionCookie).status)
         val boundary = "clear-all-followup-boundary"
         val upload = multipart(
             boundary,
@@ -277,7 +308,7 @@ class LocalDropServerApiTest {
             request(
                 "POST",
                 "/api/upload",
-                token,
+                sessionCookie,
                 "multipart/form-data; boundary=$boundary",
                 upload
             ).status
@@ -289,7 +320,7 @@ class LocalDropServerApiTest {
 
     @Test
     fun clear_all_failure_keeps_existing_metadata_and_files() {
-        val token = authenticate()
+        val sessionCookie = authenticate()
         repository.addText("Keep this text")
         val source = File(context.cacheDir, "clear-all-failure-source.bin").apply {
             writeBytes("keep this file".toByteArray())
@@ -305,7 +336,7 @@ class LocalDropServerApiTest {
         val invalidMetadata = gson.toJson(invalidItems)
         metadataFile.writeText(invalidMetadata)
 
-        val result = request("DELETE", "/api/items", token)
+        val result = request("DELETE", "/api/items", sessionCookie)
 
         assertEquals(500, result.status)
         assertEquals(invalidMetadata, metadataFile.readText())
@@ -318,31 +349,43 @@ class LocalDropServerApiTest {
     private fun authenticate(): String {
         val result = postJson("/api/login", gson.toJson(mapOf("code" to server.getAccessCode())))
         assertEquals(200, result.status)
-        return gson.fromJson(result.body, Map::class.java)["token"] as String
+        assertEquals(true, gson.fromJson(result.body, Map::class.java)["ok"])
+        assertPersistentSessionCookie(result.setCookie)
+        return result.setCookie?.substringBefore(';') ?: throw AssertionError("Login did not set a session cookie")
     }
 
-    private fun postJson(path: String, body: String, token: String? = null) =
-        request("POST", path, token, "application/json; charset=UTF-8", body.toByteArray())
+    private fun assertPersistentSessionCookie(setCookie: String?) {
+        assertNotNull("Login did not set a persistent session cookie", setCookie)
+        assertTrue(
+            setCookie!!,
+            Regex("localdrop-session=[A-Za-z0-9_-]{43}; Path=/; HttpOnly; SameSite=Strict; Max-Age=34560000")
+                .matches(setCookie)
+        )
+    }
+
+    private fun postJson(path: String, body: String, sessionCookie: String? = null) =
+        request("POST", path, sessionCookie, "application/json; charset=UTF-8", body.toByteArray())
 
     private fun request(
         method: String,
         path: String,
-        token: String? = null,
+        sessionCookie: String? = null,
         contentType: String? = null,
         body: ByteArray? = null
     ): HttpResult {
-        val connection = open(method, path, token, contentType, body)
+        val connection = open(method, path, sessionCookie, contentType, body)
         val status = connection.responseCode
         val stream = if (status < 400) connection.inputStream else connection.errorStream
         val responseBody = stream?.use { it.readBytes().toString(Charsets.UTF_8) } ?: ""
+        val setCookie = connection.getHeaderField("Set-Cookie")
         connection.disconnect()
-        return HttpResult(status, responseBody)
+        return HttpResult(status, responseBody, setCookie)
     }
 
     private fun open(
         method: String,
         path: String,
-        token: String? = null,
+        sessionCookie: String? = null,
         contentType: String? = null,
         body: ByteArray? = null
     ): HttpURLConnection {
@@ -351,7 +394,7 @@ class LocalDropServerApiTest {
         connection.connectTimeout = 3_000
         connection.readTimeout = 5_000
         connection.requestMethod = method
-        if (token != null) connection.setRequestProperty("Authorization", "Bearer $token")
+        if (sessionCookie != null) connection.setRequestProperty("Cookie", sessionCookie)
         if (contentType != null) connection.setRequestProperty("Content-Type", contentType)
         if (body != null) {
             connection.doOutput = true
@@ -380,5 +423,5 @@ class LocalDropServerApiTest {
         return output.toByteArray()
     }
 
-    private data class HttpResult(val status: Int, val body: String)
+    private data class HttpResult(val status: Int, val body: String, val setCookie: String?)
 }
